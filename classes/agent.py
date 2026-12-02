@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from datetime import datetime
 from openai import OpenAI
 
@@ -92,7 +93,8 @@ class Agent:
                  memory_dir: str = None, max_turns: int = 8, approval_callback=None,
                  dangerous_tools: set = None, request_timeout: int = 180,
                  context_budget_tokens: int = 6000, model: str = "",
-                 show_trim_notice: bool = False, clean_output: bool = True):
+                 show_trim_notice: bool = False, clean_output: bool = True,
+                 timing_callback=None):
         # Explicit timeout and a single retry: the SDK default (600s read, 2 retries)
         # can leave the CLI silent for ~30 minutes when the local server stalls.
         self.request_timeout = request_timeout
@@ -108,6 +110,11 @@ class Agent:
         # become line breaks, markdown tables become dash lists). CLEAN_OUTPUT
         # in the config turns it off to show the raw model output.
         self.clean_output = clean_output
+        # Frontend hook for live timing events (e.g. a console printer). The
+        # core never prints timings itself; run() fills last_run_stats and the
+        # frontend decides what to display.
+        self.timing_callback = timing_callback
+        self.last_run_stats = None
         self.base_url = base_url
         # Model name sent with each request. Empty means auto-detect: the first
         # model the server reports via /models is used, falling back to
@@ -435,48 +442,79 @@ class Agent:
     # ==========================================
     # 🔄 AGENTIC LOOP
     # ==========================================
+    def _emit_timing(self, event: dict):
+        """Sends a timing event to the frontend, if one is listening. A frontend error never breaks the loop."""
+        if self.timing_callback:
+            try:
+                self.timing_callback(event)
+            except Exception:
+                pass
+
     def run(self, user_prompt: str) -> str:
-        """Runs the agent loop: model -> tools -> model ... until a text answer or the turn limit."""
+        """Runs the agent loop: model -> tools -> model ... until a text answer or the turn limit.
+
+        Timing: every model call and tool call is measured. Live events go to
+        timing_callback ({"kind": "tool", "name": ..., "seconds": ...}); the
+        totals land in self.last_run_stats for the frontend to print:
+            {"total_s": float, "model_s": float, "tool_s": float,
+             "steps": [{"tool": name, "seconds": float}, ...]}
+        """
         self.messages.append({"role": "user", "content": user_prompt})
 
         recent_calls = []  # loop detection: ("name", "args") of the last few tool calls
+        stats = {"steps": [], "model_s": 0.0, "tool_s": 0.0}
+        run_start = time.perf_counter()
 
-        for turn in range(self.max_turns):
-            response_message = self._call_model()
-            if response_message is None:
-                return ("❌ I got no answer from the model server. Either LM Studio is not running, "
-                        f"or the model needed more than {self.request_timeout} seconds to respond "
-                        "(raise REQUEST_TIMEOUT in the config, or use /clear to shrink the context). "
-                        "Your message is saved in history; try again once the server is up.")
+        try:
+            for turn in range(self.max_turns):
+                model_start = time.perf_counter()
+                response_message = self._call_model()
+                stats["model_s"] += time.perf_counter() - model_start
+                if response_message is None:
+                    return ("❌ I got no answer from the model server. Either LM Studio is not running, "
+                            f"or the model needed more than {self.request_timeout} seconds to respond "
+                            "(raise REQUEST_TIMEOUT in the config, or use /clear to shrink the context). "
+                            "Your message is saved in history; try again once the server is up.")
 
-            self.messages.append(self._clean_message(response_message))
+                self.messages.append(self._clean_message(response_message))
 
-            if not response_message.tool_calls:
-                self.save_memory()
-                final_text = response_message.content or "(The model returned an empty response.)"
-                # Clean for the console only; the original stays in memory.
-                return clean_for_console(final_text) if self.clean_output else final_text
+                if not response_message.tool_calls:
+                    self.save_memory()
+                    final_text = response_message.content or "(The model returned an empty response.)"
+                    # Clean for the console only; the original stays in memory.
+                    return clean_for_console(final_text) if self.clean_output else final_text
 
-            # Execute every requested tool, then loop back to the model
-            for tool_call in response_message.tool_calls:
-                signature = (tool_call.function.name, tool_call.function.arguments or "")
-                recent_calls.append(signature)
+                # Execute every requested tool, then loop back to the model
+                for tool_call in response_message.tool_calls:
+                    signature = (tool_call.function.name, tool_call.function.arguments or "")
+                    recent_calls.append(signature)
 
-                tool_output = self._execute_tool_call(tool_call)
-                self.messages.append({
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "name": tool_call.function.name,
-                    "content": tool_output
-                })
+                    tool_start = time.perf_counter()
+                    tool_output = self._execute_tool_call(tool_call)
+                    tool_seconds = time.perf_counter() - tool_start
+                    stats["tool_s"] += tool_seconds
+                    stats["steps"].append({"tool": tool_call.function.name, "seconds": round(tool_seconds, 2)})
+                    self._emit_timing({"kind": "tool", "name": tool_call.function.name, "seconds": tool_seconds})
+                    self.messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "name": tool_call.function.name,
+                        "content": tool_output
+                    })
 
-            # Loop detection: the exact same call 3 times in a row means we are stuck
-            if len(recent_calls) >= 3 and len(set(recent_calls[-3:])) == 1:
-                self.save_memory()
-                return ("⚠️ I stopped because the model repeated the same tool call 3 times without progress. "
-                        "Try rephrasing your request or use /clear to reset memory.")
+                # Loop detection: the exact same call 3 times in a row means we are stuck
+                if len(recent_calls) >= 3 and len(set(recent_calls[-3:])) == 1:
+                    self.save_memory()
+                    return ("⚠️ I stopped because the model repeated the same tool call 3 times without progress. "
+                            "Try rephrasing your request or use /clear to reset memory.")
 
-        # Turn limit reached
-        self.save_memory()
-        return (f"⚠️ Reached the maximum of {self.max_turns} tool rounds for one request. "
-                "The work so far is saved in history; ask me to continue to pick up where I stopped.")
+            # Turn limit reached
+            self.save_memory()
+            return (f"⚠️ Reached the maximum of {self.max_turns} tool rounds for one request. "
+                    "The work so far is saved in history; ask me to continue to pick up where I stopped.")
+        finally:
+            # Totals are filled whatever path the run took, even an interrupt.
+            stats["total_s"] = round(time.perf_counter() - run_start, 2)
+            stats["model_s"] = round(stats["model_s"], 2)
+            stats["tool_s"] = round(stats["tool_s"], 2)
+            self.last_run_stats = stats

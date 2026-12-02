@@ -145,6 +145,7 @@ The global config lives at:
 | `CONTEXT_BUDGET_TOKENS` | `6000` | Estimated token cap per request; older messages are skipped (never deleted) when the history grows past it |
 | `SHOW_TRIM_NOTICE` | `false` | Print a line whenever older messages are skipped to fit the context budget; off keeps the chat quiet |
 | `CLEAN_OUTPUT` | `true` | Clean model replies for the console: `<br>` tags become line breaks and markdown tables become dash lists; set `false` for raw model output |
+| `SHOW_TIMING` | `true` | Show one timing line per tool call and a total after each answer (model time vs tool time) |
 | `MODEL` | empty | Model name sent to the server. Empty auto-detects the server's first loaded model; set it when the server hosts several models |
 
 Missing keys are added automatically on the next run, so old config files keep working. The per-folder `settings.json` next to your project is the config that travels with the folder; the global one in your home directory applies everywhere else.

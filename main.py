@@ -29,6 +29,9 @@ DEFAULT_CONFIG = {
     # Clean up model replies for the console: <br> tags become line breaks and
     # markdown tables become dash lists. Set false to see the raw model output.
     "CLEAN_OUTPUT": True,
+    # Show how long each run takes: one line per tool call, then a total
+    # (model time vs tool time) after each answer. Set false to hide them.
+    "SHOW_TIMING": True,
     # Model name sent to the server. Empty means auto-detect from the server
     # (recommended: works with LM Studio, Ollama, llama.cpp and others).
     "MODEL": ""
@@ -182,6 +185,13 @@ if __name__ == "__main__":
                 return False
             print("    Please answer y, n or a.")
 
+    show_timing = bool(config.get("SHOW_TIMING", True))
+
+    def timing_printer(event: dict):
+        """Prints one compact timing line per tool call (frontend side of the core's timing events)."""
+        if show_timing and event.get("kind") == "tool":
+            print(f"⏱️ {event.get('name')}: {event.get('seconds', 0):.1f}s")
+
     # 4. Initialize Agent with Managers AND Dynamic Config from JSON
     try:
         max_turns = int(config.get("MAX_TURNS", 8))
@@ -206,7 +216,8 @@ if __name__ == "__main__":
         context_budget_tokens=context_budget,
         model=str(config.get("MODEL", "") or ""),
         show_trim_notice=bool(config.get("SHOW_TRIM_NOTICE", False)),
-        clean_output=bool(config.get("CLEAN_OUTPUT", True))
+        clean_output=bool(config.get("CLEAN_OUTPUT", True)),
+        timing_callback=timing_printer
     )
 
     # Startup reachability check: one clear line instead of a later surprise
@@ -282,3 +293,6 @@ if __name__ == "__main__":
             continue
         print("=====================================================================")
         print(f"\nAgent: {result}\n")
+        if show_timing and agent.last_run_stats:
+            s = agent.last_run_stats
+            print(f"⏱️ Total: {s['total_s']:.1f}s (model: {s['model_s']:.1f}s, tools: {s['tool_s']:.1f}s)\n")
