@@ -22,10 +22,23 @@ class Agent:
     # Tools that always require user approval before running (unless auto-approve is on).
     DEFAULT_DANGEROUS_TOOLS = {"execute_command"}
 
+    # Rough estimate for English/code text; good enough for budgeting.
+    CHARS_PER_TOKEN = 4
+
     def __init__(self, base_url: str, api_key: str, managers: list, workspace_path: str = "./workspace",
                  memory_dir: str = None, max_turns: int = 8, approval_callback=None,
-                 dangerous_tools: set = None):
-        self.client = OpenAI(base_url=base_url, api_key=api_key)
+                 dangerous_tools: set = None, request_timeout: int = 180,
+                 context_budget_tokens: int = 6000):
+        # Explicit timeout and a single retry: the SDK default (600s read, 2 retries)
+        # can leave the CLI silent for ~30 minutes when the local server stalls.
+        self.request_timeout = request_timeout
+        # Upper bound on tokens sent per request. Small local models (e.g. 1.7B with
+        # a 4k-32k window) stall or lose track when the migrated history overflows
+        # the server-side context. Trimming here bounds what is SENT; the full
+        # history always stays in the memory files.
+        self.context_budget_tokens = context_budget_tokens
+        self.client = OpenAI(base_url=base_url, api_key=api_key,
+                             timeout=request_timeout, max_retries=1)
         self.managers = managers
         self.max_turns = max_turns
         self.approval_callback = approval_callback
@@ -63,7 +76,8 @@ class Agent:
                            "All file operations are strictly restricted to the './workspace' directory. "
                            "CRITICAL RULE: Before executing ANY OS commands using execute_command, you MUST FIRST use the get_system_info tool to check the current Operating System. "
                            "This ensures you use the correct commands for the specific OS (e.g., use 'dir' for Windows, 'ls' for Linux/macOS). "
-                           "Always use available tools when precise calculations, external info, or file actions are needed."
+                           "Always use available tools when precise calculations, external info, or file actions are needed. "
+                           "Conversation memory is saved automatically outside the workspace; never read or write chat history files yourself."
             }
         ]
 
@@ -100,6 +114,12 @@ class Agent:
                     if isinstance(loaded_messages, list) and len(loaded_messages) > 0:
                         self.messages = loaded_messages
                         self.save_memory()
+                        # Remove the stale legacy file so the file tools no longer list it
+                        # inside the sandbox and the model does not read outdated memory.
+                        try:
+                            os.remove(self.legacy_memory_file)
+                        except Exception:
+                            pass
                         print(f"✅ Migrated {len(self.messages) - 1} messages from the old workspace memory file.")
                         return
             except Exception:
@@ -190,18 +210,69 @@ class Agent:
             ]
         return clean_msg
 
+    def _estimate_tokens(self, messages) -> int:
+        """Cheap token estimate over a message list (content plus tool-call arguments)."""
+        total = 0
+        for msg in messages:
+            total += len(msg.get('content') or '') // self.CHARS_PER_TOKEN + 4
+            for tool_call in (msg.get('tool_calls') or []):
+                total += len(tool_call['function'].get('arguments') or '') // self.CHARS_PER_TOKEN + 8
+        return total
+
+    def _trim_messages_for_context(self):
+        """Returns the message list bounded to context_budget_tokens.
+
+        Keeps the system prompt and the NEWEST messages, drops the oldest. Boundary
+        orphans are removed too: a tool result without its call, or a call without
+        its results, breaks the API contract. self.messages is never modified.
+        """
+        budget = self.context_budget_tokens
+        if not budget or budget <= 0:
+            return self.messages
+
+        system = self.messages[:1]
+        rest = self.messages[1:]
+
+        kept = []
+        total = self._estimate_tokens(system)
+        for msg in reversed(rest):
+            cost = self._estimate_tokens([msg])
+            if total + cost > budget and kept:
+                break
+            kept.append(msg)
+            total += cost
+        kept.reverse()
+
+        # Drop orphan tool results, then an orphan tool-calling assistant message
+        while kept and kept[0].get('role') == 'tool':
+            kept.pop(0)
+        if kept and kept[0].get('role') == 'assistant' and kept[0].get('tool_calls'):
+            kept.pop(0)
+            while kept and kept[0].get('role') == 'tool':
+                kept.pop(0)
+
+        trimmed = len(rest) - len(kept)
+        if trimmed > 0:
+            print(f"🧹 Sent only the newest messages to the model ({trimmed} oldest skipped this request; full history stays in the memory files).")
+        return system + kept
+
     def _call_model(self):
         """Calls the chat completions API. Returns the response message, or None on failure."""
         try:
             response = self.client.chat.completions.create(
                 model="local-model",
-                messages=self.messages,
+                messages=self._trim_messages_for_context(),
                 tools=self.tools_schemas,
                 tool_choice="auto"
             )
             return response.choices[0].message
         except Exception as e:
-            print(f"❌ Error contacting the model server: {e}")
+            error_kind = type(e).__name__
+            if 'Timeout' in error_kind:
+                print(f"⏱️ The model server did not answer within {self.request_timeout} seconds. "
+                      "The model may be overloaded or the context too large for it.")
+            else:
+                print(f"❌ Error contacting the model server: {e}")
             return None
 
     def _execute_tool_call(self, tool_call) -> str:
@@ -251,7 +322,9 @@ class Agent:
         for turn in range(self.max_turns):
             response_message = self._call_model()
             if response_message is None:
-                return ("❌ I could not reach the model server (is LM Studio running?). "
+                return ("❌ I got no answer from the model server. Either LM Studio is not running, "
+                        f"or the model needed more than {self.request_timeout} seconds to respond "
+                        "(raise REQUEST_TIMEOUT in the config, or use /clear to shrink the context). "
                         "Your message is saved in history; try again once the server is up.")
 
             self.messages.append(self._clean_message(response_message))

@@ -1,15 +1,21 @@
-DigitalMindX docs + requirements (Dec 2, 2026)
+DigitalMindX hotfix 2: silent-hang + stale memory + context trimming (Dec 2, 2026)
 
-New files (copy into the repo root):
-  requirements.txt   pinned dependencies (verified installable: openai, ddgs, requests, beautifulsoup4)
-  README.md          project overview, English
-  README_AR.md       نفس النظرة العامة بالعربية
-  USER_GUIDE_EN.md   install, LM Studio, folder layout, slash commands, approvals, config
-  USER_GUIDE_AR.md   نفس الدليل بالعربية
-  TECHNICAL_EN.md    every class and function with line numbers
-  TECHNICAL_AR.md    نفس الشرح التقني بالعربية
+Changed files (copy over your repo):
+  classes/agent.py
+  main.py
 
-Changed file:
-  .gitignore         adds .digitalmindx/ so per-folder memory is never committed
+Includes the previous hotfix (REQUEST_TIMEOUT + legacy memory cleanup) plus:
+  - Context trimming: each request sends only the newest messages that fit
+    CONTEXT_BUDGET_TOKENS (default 6000, estimated). Older messages are skipped
+    for that request, never deleted. Boundary tool call/result pairs are kept
+    consistent so the API never rejects the trimmed list. A notice prints when
+    trimming happens.
 
-Note: DOCUMENTATION_AR.md in the repo documents the pre-fix code (old memory location, no approval gate). The new TECHNICAL_AR.md replaces it.
+  With a 1.7B model this matters: a long migrated history plus 9 tool schemas
+  can overflow the LM Studio context window, which makes generation slow and
+  tool calling unreliable.
+
+Recommended for a 1.7B model in LM Studio:
+  - Set the model context length to at least 8192 in LM Studio.
+  - Keep CONTEXT_BUDGET_TOKENS at or below that minus ~1500 for the tool schemas.
+  - Use /clear between unrelated tasks.

@@ -15,7 +15,14 @@ DEFAULT_CONFIG = {
     # Safety: ask before the agent runs any OS command. Set true only if you trust the model.
     "AUTO_APPROVE": False,
     # Maximum tool-call rounds per request before the agent stops and reports back.
-    "MAX_TURNS": 8
+    "MAX_TURNS": 8,
+    # Seconds to wait for the model server before giving up. The openai SDK default
+    # (600s plus retries) can leave the CLI silent for half an hour on a slow model.
+    "REQUEST_TIMEOUT": 180,
+    # Max tokens (estimated) sent to the model per request. Older messages are
+    # skipped, never deleted. Lower this for small models; raise it if your
+    # LM Studio context length setting is larger.
+    "CONTEXT_BUDGET_TOKENS": 6000
 }
 
 
@@ -171,13 +178,23 @@ if __name__ == "__main__":
         max_turns = int(config.get("MAX_TURNS", 8))
     except (TypeError, ValueError):
         max_turns = 8
+    try:
+        request_timeout = int(config.get("REQUEST_TIMEOUT", 180))
+    except (TypeError, ValueError):
+        request_timeout = 180
+    try:
+        context_budget = int(config.get("CONTEXT_BUDGET_TOKENS", 6000))
+    except (TypeError, ValueError):
+        context_budget = 6000
 
     agent = Agent(
         base_url=config["URL"],
         api_key=config["API"],
         managers=[search_manager, file_manager, executer_manager, scraper_manager],
         max_turns=max_turns,
-        approval_callback=approval_gate
+        approval_callback=approval_gate,
+        request_timeout=request_timeout,
+        context_budget_tokens=context_budget
     )
 
     # 5. Run Interactive Loop
