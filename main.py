@@ -23,6 +23,12 @@ DEFAULT_CONFIG = {
     # skipped, never deleted. Lower this for small models; raise it if your
     # LM Studio context length setting is larger.
     "CONTEXT_BUDGET_TOKENS": 6000,
+    # Print a line whenever older messages are skipped to fit the context
+    # budget. Off by default so normal chats stay quiet.
+    "SHOW_TRIM_NOTICE": False,
+    # Clean up model replies for the console: <br> tags become line breaks and
+    # markdown tables become dash lists. Set false to see the raw model output.
+    "CLEAN_OUTPUT": True,
     # Model name sent to the server. Empty means auto-detect from the server
     # (recommended: works with LM Studio, Ollama, llama.cpp and others).
     "MODEL": ""
@@ -198,7 +204,9 @@ if __name__ == "__main__":
         approval_callback=approval_gate,
         request_timeout=request_timeout,
         context_budget_tokens=context_budget,
-        model=str(config.get("MODEL", "") or "")
+        model=str(config.get("MODEL", "") or ""),
+        show_trim_notice=bool(config.get("SHOW_TRIM_NOTICE", False)),
+        clean_output=bool(config.get("CLEAN_OUTPUT", True))
     )
 
     # Startup reachability check: one clear line instead of a later surprise

@@ -1,6 +1,69 @@
 import json
 import os
+import re
+from datetime import datetime
 from openai import OpenAI
+
+# ==========================================
+# 🧹 CONSOLE OUTPUT CLEANUP
+# ==========================================
+def _split_table_row(line: str) -> list:
+    """Splits a markdown table row into trimmed cells."""
+    return [cell.strip() for cell in line.strip().strip('|').split('|')]
+
+
+def _is_table_row(line: str) -> bool:
+    s = line.strip()
+    return s.startswith('|') and s.count('|') >= 2
+
+
+def _is_separator_row(line: str) -> bool:
+    # The | --- | --- | row under a markdown table header
+    cells = _split_table_row(line)
+    return bool(cells) and all(cell and set(cell) <= set('-: ') for cell in cells)
+
+
+def _table_block_to_dash_list(block: list) -> list:
+    """Converts markdown table lines to dash-list lines, using the header as labels."""
+    rows = [_split_table_row(line) for line in block if not _is_separator_row(line)]
+    if not rows:
+        return block
+    header = rows[0]
+    if len(rows) == 1:
+        return ["- " + ", ".join(header)]
+    out = []
+    for row in rows[1:]:
+        parts = []
+        for idx, cell in enumerate(row):
+            label = header[idx] if idx < len(header) and header[idx] else f"Column {idx + 1}"
+            parts.append(f"{label}: {cell}")
+        out.append("- " + ", ".join(parts))
+    return out
+
+
+def clean_for_console(text: str) -> str:
+    """Light cleanup so model replies read well in a plain terminal.
+
+    Turns HTML <br> tags into real line breaks and unfolds any markdown table
+    the model still emits into a dash list. Everything else passes through.
+    """
+    if not text:
+        return text
+    text = re.sub(r'(?i)<br\s*/?>', '\n', text)
+    lines = text.split('\n')
+    out = []
+    i = 0
+    while i < len(lines):
+        if _is_table_row(lines[i]):
+            block = []
+            while i < len(lines) and _is_table_row(lines[i]):
+                block.append(lines[i])
+                i += 1
+            out.extend(_table_block_to_dash_list(block))
+        else:
+            out.append(lines[i])
+            i += 1
+    return '\n'.join(out)
 
 # ==========================================
 # 🤖 AGENT RUNNER
@@ -28,7 +91,8 @@ class Agent:
     def __init__(self, base_url: str, api_key: str, managers: list, workspace_path: str = "./workspace",
                  memory_dir: str = None, max_turns: int = 8, approval_callback=None,
                  dangerous_tools: set = None, request_timeout: int = 180,
-                 context_budget_tokens: int = 6000, model: str = ""):
+                 context_budget_tokens: int = 6000, model: str = "",
+                 show_trim_notice: bool = False, clean_output: bool = True):
         # Explicit timeout and a single retry: the SDK default (600s read, 2 retries)
         # can leave the CLI silent for ~30 minutes when the local server stalls.
         self.request_timeout = request_timeout
@@ -37,6 +101,13 @@ class Agent:
         # the server-side context. Trimming here bounds what is SENT; the full
         # history always stays in the memory files.
         self.context_budget_tokens = context_budget_tokens
+        # Off by default: a notice after every model call is noise. Turn it on
+        # via the SHOW_TRIM_NOTICE config key when debugging context trimming.
+        self.show_trim_notice = show_trim_notice
+        # On by default: model replies get a light console cleanup (<br> tags
+        # become line breaks, markdown tables become dash lists). CLEAN_OUTPUT
+        # in the config turns it off to show the raw model output.
+        self.clean_output = clean_output
         self.base_url = base_url
         # Model name sent with each request. Empty means auto-detect: the first
         # model the server reports via /models is used, falling back to
@@ -75,20 +146,33 @@ class Agent:
         self.legacy_memory_file = os.path.join(self.workspace_path, "chat_history.md")
 
         # Initialize conversation memory with the system prompt
-        self.messages = [
-            {
-                "role": "system",
-                "content": "Your name is DigitalMindX and you are a helpful AI Cyber Security Engineer equipped with web search, file management, web scraping, and OS execution tools. "
-                           "All file operations are strictly restricted to the './workspace' directory. "
-                           "CRITICAL RULE: Before executing ANY OS commands using execute_command, you MUST FIRST use the get_system_info tool to check the current Operating System. "
-                           "This ensures you use the correct commands for the specific OS (e.g., use 'dir' for Windows, 'ls' for Linux/macOS). "
-                           "Always use available tools when precise calculations, external info, or file actions are needed. "
-                           "Conversation memory is saved automatically outside the workspace; never read or write chat history files yourself."
-            }
-        ]
+        self.messages = [{"role": "system", "content": self._build_system_prompt()}]
 
-        # Load previous memory on startup
+        # Load previous memory on startup, then refresh the system prompt so the
+        # date and rules are current even when the history came from an older session.
         self.load_memory()
+        self._refresh_system_prompt()
+
+    def _build_system_prompt(self) -> str:
+        """Builds the system prompt, including today's date and console formatting rules."""
+        today = datetime.now().strftime("%A, %B %d, %Y")
+        return ("Your name is DigitalMindX and you are a helpful AI Cyber Security Engineer equipped with web search, file management, web scraping, and OS execution tools. "
+                "All file operations are strictly restricted to the './workspace' directory. "
+                "CRITICAL RULE: Before executing ANY OS commands using execute_command, you MUST FIRST use the get_system_info tool to check the current Operating System. "
+                "This ensures you use the correct commands for the specific OS (e.g., use 'dir' for Windows, 'ls' for Linux/macOS). "
+                "Always use available tools when precise calculations, external info, or file actions are needed. "
+                "Conversation memory is saved automatically outside the workspace; never read or write chat history files yourself. "
+                f"Today's date is {today}; use it whenever you date or timestamp an answer. "
+                "Your answers are printed in a plain text console: never use markdown tables or HTML tags such as <br>; "
+                "write short plain paragraphs or simple dash lists instead.")
+
+    def _refresh_system_prompt(self):
+        """Replaces the stored system prompt with a fresh one, keeping the date current across sessions."""
+        prompt = self._build_system_prompt()
+        if self.messages and self.messages[0].get('role') == 'system':
+            self.messages[0]['content'] = prompt
+        else:
+            self.messages.insert(0, {"role": "system", "content": prompt})
 
     # ==========================================
     # 💾 MEMORY (JSON sidecar + Markdown view, outside the sandbox)
@@ -258,7 +342,7 @@ class Agent:
                 kept.pop(0)
 
         trimmed = len(rest) - len(kept)
-        if trimmed > 0:
+        if trimmed > 0 and self.show_trim_notice:
             print(f"🧹 Sent only the newest messages to the model ({trimmed} oldest skipped this request; full history stays in the memory files).")
         return system + kept
 
@@ -369,7 +453,9 @@ class Agent:
 
             if not response_message.tool_calls:
                 self.save_memory()
-                return response_message.content or "(The model returned an empty response.)"
+                final_text = response_message.content or "(The model returned an empty response.)"
+                # Clean for the console only; the original stays in memory.
+                return clean_for_console(final_text) if self.clean_output else final_text
 
             # Execute every requested tool, then loop back to the model
             for tool_call in response_message.tool_calls:
