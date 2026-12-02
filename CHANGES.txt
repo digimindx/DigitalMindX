@@ -1,0 +1,15 @@
+DigitalMindX docs + requirements (Dec 2, 2026)
+
+New files (copy into the repo root):
+  requirements.txt   pinned dependencies (verified installable: openai, ddgs, requests, beautifulsoup4)
+  README.md          project overview, English
+  README_AR.md       نفس النظرة العامة بالعربية
+  USER_GUIDE_EN.md   install, LM Studio, folder layout, slash commands, approvals, config
+  USER_GUIDE_AR.md   نفس الدليل بالعربية
+  TECHNICAL_EN.md    every class and function with line numbers
+  TECHNICAL_AR.md    نفس الشرح التقني بالعربية
+
+Changed file:
+  .gitignore         adds .digitalmindx/ so per-folder memory is never committed
+
+Note: DOCUMENTATION_AR.md in the repo documents the pre-fix code (old memory location, no approval gate). The new TECHNICAL_AR.md replaces it.

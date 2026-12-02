@@ -1,0 +1,17 @@
+# DigitalMindX dependencies
+# Install with: pip install -r requirements.txt
+
+# OpenAI-compatible client used to talk to LM Studio (or any compatible endpoint)
+openai>=1.40,<4
+
+# Web search tool (DuckDuckGo); the package was renamed from duckduckgo_search to ddgs
+ddgs>=9.0,<10
+
+# Web page fetching for the scraper tool
+requests>=2.31,<3
+
+# HTML parsing for the scraper tool
+beautifulsoup4>=4.12,<5
+
+# Optional, only needed to build the standalone .exe from DigitalMindX.spec:
+# pyinstaller>=6.0,<7

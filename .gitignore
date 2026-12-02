@@ -3,3 +3,4 @@ classes/__pycache__
 build/
 dist/
 workspace/
+.digitalmindx/
