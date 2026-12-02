@@ -159,6 +159,28 @@ class Agent:
         # date and rules are current even when the history came from an older session.
         self.load_memory()
         self._refresh_system_prompt()
+        self._drop_unfinished_tail()
+
+    def _drop_unfinished_tail(self):
+        """Removes a half-finished tool-call turn left by an interrupted run.
+
+        If the previous session was cut (Ctrl+C, crash, timeout) while tools were
+        running, the history can end with tool results or an assistant message
+        whose tool calls have no results yet. Sent back to the API, that sequence
+        is invalid or makes the model resume work nobody asked for. The complete
+        turns before it are kept.
+        """
+        dropped = 0
+        while len(self.messages) > 1:
+            last = self.messages[-1]
+            if last.get('role') == 'tool' or (last.get('role') == 'assistant' and last.get('tool_calls')):
+                self.messages.pop()
+                dropped += 1
+            else:
+                break
+        if dropped:
+            self.save_memory()
+            print(f"🧹 Removed {dropped} unfinished message(s) left by an interrupted run. Previous work is still in the history above them.")
 
     def _build_system_prompt(self) -> str:
         """Builds the system prompt, including today's date and console formatting rules."""

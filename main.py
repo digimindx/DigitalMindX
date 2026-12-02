@@ -255,6 +255,7 @@ if __name__ == "__main__":
 
         elif prompt.lower() == "/?" or prompt.lower() == "/help":
             showHelp()
+            continue
 
         # Direct Command Execution (Bypasses AI)
         elif prompt.lower().startswith("/command "):
