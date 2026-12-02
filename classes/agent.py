@@ -6,29 +6,59 @@ from openai import OpenAI
 # 🤖 AGENT RUNNER
 # ==========================================
 class Agent:
-    """Orchestrates the LLM, manages tool registration, and handles the conversation loop with persistent Markdown memory."""
+    """Orchestrates the LLM, manages tool registration, and handles the conversation loop with persistent memory.
 
-    def __init__(self, base_url: str, api_key: str, managers: list, workspace_path: str = "./workspace"):
+    Memory layout (per folder where DigitalMindX is launched):
+        .digitalmindx/chats/chat_history.json  -> machine-readable history (source of truth)
+        .digitalmindx/chats/chat_history.md    -> human-readable view, regenerated on every save
+
+    This mirrors the planned desktop app layout: a working folder holding a
+    chats folder and a settings folder, reloaded every time the folder opens.
+
+    Both live OUTSIDE the './workspace' sandbox, so the model's file tools
+    cannot read, overwrite or delete its own memory.
+    """
+
+    # Tools that always require user approval before running (unless auto-approve is on).
+    DEFAULT_DANGEROUS_TOOLS = {"execute_command"}
+
+    def __init__(self, base_url: str, api_key: str, managers: list, workspace_path: str = "./workspace",
+                 memory_dir: str = None, max_turns: int = 8, approval_callback=None,
+                 dangerous_tools: set = None):
         self.client = OpenAI(base_url=base_url, api_key=api_key)
         self.managers = managers
-        
+        self.max_turns = max_turns
+        self.approval_callback = approval_callback
+        self.dangerous_tools = set(dangerous_tools) if dangerous_tools else set(self.DEFAULT_DANGEROUS_TOOLS)
+
         # Aggregate all schemas and tools from registered managers
         self.tools_schemas = []
         self.available_tools = {}
-        
+
         for manager in self.managers:
             self.tools_schemas.extend(manager.schemas)
             self.available_tools.update(manager.tools)
 
-        # 🌟 Setup Workspace and Memory File Path
+        # 🌟 Setup Workspace (tool sandbox) and Memory directory (outside the sandbox)
         self.workspace_path = os.path.abspath(workspace_path)
-        os.makedirs(self.workspace_path, exist_ok=True) # Ensure workspace exists
-        self.memory_file = os.path.join(self.workspace_path, "chat_history.md")
+        os.makedirs(self.workspace_path, exist_ok=True)
+
+        if memory_dir:
+            self.memory_dir = os.path.abspath(memory_dir)
+        else:
+            # Sibling of the workspace: per-folder memory the file tools cannot reach.
+            # Layout: <working folder>/.digitalmindx/chats/ (settings/ sits beside it).
+            self.memory_dir = os.path.abspath(os.path.join(self.workspace_path, os.pardir, ".digitalmindx", "chats"))
+        os.makedirs(self.memory_dir, exist_ok=True)
+
+        self.memory_json_file = os.path.join(self.memory_dir, "chat_history.json")
+        self.memory_md_file = os.path.join(self.memory_dir, "chat_history.md")
+        self.legacy_memory_file = os.path.join(self.workspace_path, "chat_history.md")
 
         # Initialize conversation memory with the system prompt
         self.messages = [
             {
-                "role": "system", 
+                "role": "system",
                 "content": "Your name is DigitalMindX and you are a helpful AI Cyber Security Engineer equipped with web search, file management, web scraping, and OS execution tools. "
                            "All file operations are strictly restricted to the './workspace' directory. "
                            "CRITICAL RULE: Before executing ANY OS commands using execute_command, you MUST FIRST use the get_system_info tool to check the current Operating System. "
@@ -37,112 +67,116 @@ class Agent:
             }
         ]
 
-        # Load previous memory from Markdown file on startup
+        # Load previous memory on startup
         self.load_memory()
 
+    # ==========================================
+    # 💾 MEMORY (JSON sidecar + Markdown view, outside the sandbox)
+    # ==========================================
     def load_memory(self):
-        """Loads chat history from the Markdown file inside the workspace folder."""
-        if os.path.exists(self.memory_file):
+        """Loads chat history from the JSON sidecar, with best-effort migration from the legacy Markdown format."""
+        # 1) Preferred: the JSON sidecar (safe against ``` fences in message content)
+        if os.path.exists(self.memory_json_file):
             try:
-                with open(self.memory_file, 'r', encoding='utf-8') as f:
+                with open(self.memory_json_file, 'r', encoding='utf-8') as f:
+                    loaded_messages = json.load(f)
+                if isinstance(loaded_messages, list) and len(loaded_messages) > 0:
+                    self.messages = loaded_messages
+                    print(f"✅ Loaded {len(self.messages) - 1} previous messages from '{self.memory_json_file}'")
+                else:
+                    print(f"⚠️ '{self.memory_json_file}' found but empty/invalid. Starting fresh.")
+            except Exception as e:
+                print(f"❌ Error loading memory: {e}. Starting fresh.")
+            return
+
+        # 2) One-time migration from the legacy in-workspace Markdown file (pre-fix format)
+        if os.path.exists(self.legacy_memory_file):
+            try:
+                with open(self.legacy_memory_file, 'r', encoding='utf-8') as f:
                     content = f.read()
-                
-                # Extract the JSON data from the markdown code block
                 if '```json' in content:
                     json_str = content.split('```json')[1].split('```')[0].strip()
                     loaded_messages = json.loads(json_str)
-                    
-                    # Validate structure and load
                     if isinstance(loaded_messages, list) and len(loaded_messages) > 0:
                         self.messages = loaded_messages
-                        print(f"✅ Loaded {len(self.messages) - 1} previous messages from '{self.memory_file}'")
-                    else:
-                        print(f"⚠️ '{self.memory_file}' found but invalid format. Starting fresh.")
-                else:
-                    print(f"⚠️ '{self.memory_file}' found but no JSON block found. Starting fresh.")
-            except Exception as e:
-                print(f"❌ Error loading memory: {e}. Starting fresh.")
+                        self.save_memory()
+                        print(f"✅ Migrated {len(self.messages) - 1} messages from the old workspace memory file.")
+                        return
+            except Exception:
+                # The legacy format breaks on ``` fences inside messages; nothing reliable to recover
+                print("⚠️ Old memory file could not be migrated (legacy format limitation). Starting fresh.")
         else:
             print(" No previous memory found. Starting a new chat.")
 
     def save_memory(self):
-        """Saves the current chat history to a human-readable Markdown file inside the workspace."""
+        """Saves history to the JSON sidecar (source of truth) and regenerates the Markdown view."""
         try:
-            # Create a beautiful Markdown header
-            md_content = f"# DigitalMindX Chat History\n\n"
-            md_content += f"> This file stores the conversation history for the DigitalMindX agent.\n"
-            md_content += f"> The actual data is stored in the JSON block below to ensure perfect compatibility with the AI model.\n\n"
-            
-            # Add a human-readable conversation log
+            with open(self.memory_json_file, 'w', encoding='utf-8') as f:
+                json.dump(self.messages, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            print(f"❌ Error saving memory to {self.memory_json_file}: {e}")
+
+        try:
+            md_content = "# DigitalMindX Chat History\n\n"
+            md_content += "> Human-readable view. The machine-readable source of truth is chat_history.json in the same folder.\n\n"
             md_content += "## Conversation Log\n\n"
             for msg in self.messages:
                 role = msg.get('role', 'unknown').capitalize()
-                content = msg.get('content', '')
+                content = msg.get('content') or ''
                 if content:
-                    # Format content nicely for Markdown
                     clean_content = content.replace('\n', '\n> ')
                     md_content += f"### {role}\n> {clean_content}\n\n"
-            
-            # Append the raw JSON data inside a code block for perfect reloading
-            md_content += "---\n\n## Raw Data (Do Not Edit)\n\n```json\n"
-            md_content += json.dumps(self.messages, indent=2, ensure_ascii=False)
-            md_content += "\n```\n"
-            
-            # Write to file inside the workspace
-            with open(self.memory_file, 'w', encoding='utf-8') as f:
+            with open(self.memory_md_file, 'w', encoding='utf-8') as f:
                 f.write(md_content)
-                
         except Exception as e:
-            print(f"❌ Error saving memory to {self.memory_file}: {e}")
+            print(f"❌ Error saving memory view to {self.memory_md_file}: {e}")
 
     def clear_memory(self) -> str:
-        """Clears the conversation history and resets the memory file."""
+        """Clears the conversation history and resets the memory files."""
         self.messages = [self.messages[0]]
-        self.save_memory() # Overwrite the file with just the system prompt
+        self.save_memory()
         return "✅ Conversation memory cleared. Starting fresh!"
 
     def record_direct_command(self, command: str, output: str):
         """Records a direct command execution into the chat history and saves it."""
-        # Add the user's command to history
         self.messages.append({"role": "user", "content": f"/command {command}"})
-        
-        # Add the system's output to history as an assistant response
         self.messages.append({
-            "role": "assistant", 
+            "role": "assistant",
             "content": f"Executed command directly:\n```bash\n{command}\n```\n\n**Output:**\n{output}"
         })
+        self.save_memory()
 
     def search_history(self, query: str) -> str:
         """Searches the chat history (in-memory mirror of the file) for a specific keyword."""
         if not query:
             return "Please provide a search term. Usage: /history <keyword>"
-        
+
         query_lower = query.lower()
         matches = []
-        
-        # Search through all messages for the keyword (case-insensitive)
+
         for i, msg in enumerate(self.messages):
-            content = msg.get('content', '')
+            content = msg.get('content') or ''
             if content and query_lower in content.lower():
                 role = msg.get('role', 'unknown').upper()
-                # Truncate very long messages to keep the terminal output clean
                 snippet = content[:300] + ("..." if len(content) > 300 else "")
                 matches.append(f"Turn {i} [{role}]:\n{snippet}")
-                
+
         if not matches:
             return f"❌ No matches found for '{query}' in the chat history."
-        
-        # Format and return the results
-        separator = "\n\n" + "-"*50 + "\n\n"
+
+        separator = "\n\n" + "-" * 50 + "\n\n"
         return f" Found {len(matches)} match(es) for '{query}':\n\n" + separator.join(matches)
 
+    # ==========================================
+    # 🔧 TOOL EXECUTION HELPERS
+    # ==========================================
     def _clean_message(self, message) -> dict:
-        """Converts OpenAI API response objects into clean dictionaries for LM Studio."""
+        """Converts OpenAI API response objects into clean dictionaries."""
         clean_msg = {
             "role": message.role,
             "content": message.content
         }
-        
+
         if hasattr(message, 'tool_calls') and message.tool_calls:
             clean_msg["tool_calls"] = [
                 {
@@ -156,62 +190,96 @@ class Agent:
             ]
         return clean_msg
 
-    def run(self, user_prompt: str) -> str:
-        # Append the new user message to the persistent history
-        self.messages.append({"role": "user", "content": user_prompt})
-        #print(f"🧑: {user_prompt}\n")
-
-        # Step A: Initial call to local model
-        response = self.client.chat.completions.create(
-            model="local-model",
-            messages=self.messages,
-            tools=self.tools_schemas,
-            tool_choice="auto"
-        )
-
-        response_message = response.choices[0].message
-        self.messages.append(self._clean_message(response_message))
-
-        # Step B: Check if the model requested a tool execution
-        if response_message.tool_calls:
-            for tool_call in response_message.tool_calls:
-                function_name = tool_call.function.name
-                function_args = json.loads(tool_call.function.arguments)
-                
-                print(f"[Agent Tool Execution] Calling: {function_name}({function_args})")
-                
-                if function_name in self.available_tools:
-                    tool_output = self.available_tools[function_name](**function_args)
-                    self.messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "name": function_name,
-                        "content": str(tool_output)
-                    })
-                else:
-                    print(f"[WARNING] Model requested unknown tool: '{function_name}'")
-                    self.messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "name": function_name,
-                        "content": "Error: Tool not found."
-                    })
-
-            # Step C: Send tool result back to model for final synthesis
-            final_response = self.client.chat.completions.create(
+    def _call_model(self):
+        """Calls the chat completions API. Returns the response message, or None on failure."""
+        try:
+            response = self.client.chat.completions.create(
                 model="local-model",
                 messages=self.messages,
                 tools=self.tools_schemas,
                 tool_choice="auto"
             )
-            
-            final_message = final_response.choices[0].message
-            self.messages.append(self._clean_message(final_message))
-            
-            # 🌟 Save memory after every successful turn
-            self.save_memory()
-            return final_message.content
-        else:
-            # 🌟 Save memory even if no tools were used
-            self.save_memory()
-            return response_message.content
+            return response.choices[0].message
+        except Exception as e:
+            print(f"❌ Error contacting the model server: {e}")
+            return None
+
+    def _execute_tool_call(self, tool_call) -> str:
+        """Executes one tool call with argument guarding and the approval gate. Returns the tool output string."""
+        function_name = tool_call.function.name
+
+        # Guard: malformed JSON arguments from the model must not crash the session
+        try:
+            function_args = json.loads(tool_call.function.arguments or "{}")
+            if not isinstance(function_args, dict):
+                raise ValueError("Tool arguments must be a JSON object.")
+        except Exception as e:
+            return f"Error: invalid tool arguments ({e}). Please retry the tool call with valid JSON arguments."
+
+        print(f"[Agent Tool Execution] Calling: {function_name}({function_args})")
+
+        if function_name not in self.available_tools:
+            print(f"[WARNING] Model requested unknown tool: '{function_name}'")
+            return f"Error: Tool '{function_name}' not found."
+
+        # Approval gate for dangerous tools
+        if function_name in self.dangerous_tools and self.approval_callback is not None:
+            try:
+                approved = self.approval_callback(function_name, function_args)
+            except Exception:
+                approved = False
+            if not approved:
+                print(f"[BLOCKED] User declined: {function_name}")
+                return "Error: The user declined to approve this action. Do not retry it; ask the user what they would prefer instead."
+
+        try:
+            return str(self.available_tools[function_name](**function_args))
+        except TypeError as e:
+            return f"Error: wrong arguments for tool '{function_name}': {e}"
+        except Exception as e:
+            return f"Error while running tool '{function_name}': {e}"
+
+    # ==========================================
+    # 🔄 AGENTIC LOOP
+    # ==========================================
+    def run(self, user_prompt: str) -> str:
+        """Runs the agent loop: model -> tools -> model ... until a text answer or the turn limit."""
+        self.messages.append({"role": "user", "content": user_prompt})
+
+        recent_calls = []  # loop detection: ("name", "args") of the last few tool calls
+
+        for turn in range(self.max_turns):
+            response_message = self._call_model()
+            if response_message is None:
+                return ("❌ I could not reach the model server (is LM Studio running?). "
+                        "Your message is saved in history; try again once the server is up.")
+
+            self.messages.append(self._clean_message(response_message))
+
+            if not response_message.tool_calls:
+                self.save_memory()
+                return response_message.content or "(The model returned an empty response.)"
+
+            # Execute every requested tool, then loop back to the model
+            for tool_call in response_message.tool_calls:
+                signature = (tool_call.function.name, tool_call.function.arguments or "")
+                recent_calls.append(signature)
+
+                tool_output = self._execute_tool_call(tool_call)
+                self.messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "name": tool_call.function.name,
+                    "content": tool_output
+                })
+
+            # Loop detection: the exact same call 3 times in a row means we are stuck
+            if len(recent_calls) >= 3 and len(set(recent_calls[-3:])) == 1:
+                self.save_memory()
+                return ("⚠️ I stopped because the model repeated the same tool call 3 times without progress. "
+                        "Try rephrasing your request or use /clear to reset memory.")
+
+        # Turn limit reached
+        self.save_memory()
+        return (f"⚠️ Reached the maximum of {self.max_turns} tool rounds for one request. "
+                "The work so far is saved in history; ask me to continue to pick up where I stopped.")
