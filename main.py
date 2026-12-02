@@ -3,7 +3,7 @@ import json
 from classes.agent import Agent
 from classes.filemanager import FileManager
 from classes.searchweb import SearchManager
-from classes.Executer import Executer
+from classes.Executer import Executer, DEFAULT_ALLOWED_COMMANDS
 from classes.webscrapper import WebScraper
 
 # ==========================================
@@ -18,7 +18,10 @@ def load_or_create_config():
     
     default_config = {
         "URL": "http://localhost:1234/v1",
-        "API": "lm-studio"
+        "API": "lm-studio",
+        # 🔐 Command execution policy (see classes/Executer.py)
+        "AutoApprove": False,
+        "AllowedCommands": list(DEFAULT_ALLOWED_COMMANDS)
     }
     
     # 1. Create the .digitalmindx folder if it doesn't exist
@@ -75,6 +78,21 @@ def showHelp():
     print("/?                       : Show this help.")
     print("/cls                     : Clean screen.")
     print("/clear                   : Clear memory.")
+
+
+def approve_command(command: str, argv: list, cwd: str) -> bool:
+    """Human approval gate for every shell command (fail closed)."""
+    print("\n⚠️  COMMAND EXECUTION REQUEST")
+    print(f"    Command : {command}")
+    print(f"    Program : {argv[0]}")
+    print(f"    In      : {cwd}")
+    try:
+        answer = input("    Allow this command? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("y", "yes")
+
+
 # ==========================================
 # 🚀 MAIN EXECUTION
 # ==========================================
@@ -87,10 +105,22 @@ if __name__ == "__main__":
     # 2. Initialize Managers
     search_manager = SearchManager()
     file_manager = FileManager(workspace_path="./workspace")
-    executer_manager = Executer()
+    configured_commands = config.get("AllowedCommands")
+    if not isinstance(configured_commands, (list, tuple)):
+        configured_commands = None
+    auto_approve = config.get("AutoApprove", False) is True
+    executer_manager = Executer(
+        workspace_path="./workspace",
+        allowed_commands=configured_commands,
+        approval_callback=approve_command,
+        auto_approve=auto_approve,
+    )
     scraper_manager = WebScraper()
     
     print(f"✅ Agent initialized. Workspace locked to: {file_manager.workspace_path}")
+    print(f"🔐 Command policy: {len(executer_manager.allowed_commands)} allowed programs"
+          + (" — ⚠️ AUTO-APPROVE IS ON" if auto_approve else " — approval required per command"))
+    print(f"🧾 Audit log: {executer_manager.audit_log_path}")
     
     # 3. Initialize Agent with Managers AND Dynamic Config from JSON
     agent = Agent(
