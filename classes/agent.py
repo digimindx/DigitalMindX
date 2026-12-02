@@ -28,7 +28,7 @@ class Agent:
     def __init__(self, base_url: str, api_key: str, managers: list, workspace_path: str = "./workspace",
                  memory_dir: str = None, max_turns: int = 8, approval_callback=None,
                  dangerous_tools: set = None, request_timeout: int = 180,
-                 context_budget_tokens: int = 6000):
+                 context_budget_tokens: int = 6000, model: str = ""):
         # Explicit timeout and a single retry: the SDK default (600s read, 2 retries)
         # can leave the CLI silent for ~30 minutes when the local server stalls.
         self.request_timeout = request_timeout
@@ -37,6 +37,12 @@ class Agent:
         # the server-side context. Trimming here bounds what is SENT; the full
         # history always stays in the memory files.
         self.context_budget_tokens = context_budget_tokens
+        self.base_url = base_url
+        # Model name sent with each request. Empty means auto-detect: the first
+        # model the server reports via /models is used, falling back to
+        # "local-model" (what LM Studio accepts regardless). Resolved lazily so a
+        # server that is still starting up does not lock in a wrong name.
+        self.model = model or None
         self.client = OpenAI(base_url=base_url, api_key=api_key,
                              timeout=request_timeout, max_retries=1)
         self.managers = managers
@@ -256,11 +262,43 @@ class Agent:
             print(f"🧹 Sent only the newest messages to the model ({trimmed} oldest skipped this request; full history stays in the memory files).")
         return system + kept
 
+    def _resolve_model(self):
+        """Picks the model name: the server's first reported model, else 'local-model'."""
+        if self.model:
+            return
+        try:
+            listing = self.client.models.list(timeout=5)
+            ids = [m.id for m in listing.data]
+            self.model = ids[0] if ids else "local-model"
+            print(f"🤖 Using model reported by the server: {self.model}")
+        except Exception:
+            # Server down or no /models support; stay unresolved and retry next time.
+            self.model = None
+
+    def check_server(self) -> str:
+        """Startup reachability check. Always returns a readable status string."""
+        try:
+            listing = self.client.models.list(timeout=5)
+            ids = [m.id for m in listing.data]
+            if ids:
+                if not self.model:
+                    self.model = ids[0]
+                more = f" (+{len(ids) - 1} more)" if len(ids) > 1 else ""
+                return f"✅ Connected to {self.base_url} — model in use: {self.model}{more}"
+            return (f"⚠️ The server at {self.base_url} answers but reports no loaded models. "
+                    "Load a model in your server (e.g. LM Studio) before chatting.")
+        except Exception:
+            return (f"❌ No model server reachable at {self.base_url}. Start your server "
+                    "(LM Studio, Ollama, llama.cpp...) or fix the URL in the config. "
+                    "The agent will keep trying when you chat.")
+
     def _call_model(self):
         """Calls the chat completions API. Returns the response message, or None on failure."""
+        if not self.model:
+            self._resolve_model()
         try:
             response = self.client.chat.completions.create(
-                model="local-model",
+                model=self.model or "local-model",
                 messages=self._trim_messages_for_context(),
                 tools=self.tools_schemas,
                 tool_choice="auto"

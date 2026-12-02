@@ -22,7 +22,10 @@ DEFAULT_CONFIG = {
     # Max tokens (estimated) sent to the model per request. Older messages are
     # skipped, never deleted. Lower this for small models; raise it if your
     # LM Studio context length setting is larger.
-    "CONTEXT_BUDGET_TOKENS": 6000
+    "CONTEXT_BUDGET_TOKENS": 6000,
+    # Model name sent to the server. Empty means auto-detect from the server
+    # (recommended: works with LM Studio, Ollama, llama.cpp and others).
+    "MODEL": ""
 }
 
 
@@ -194,8 +197,12 @@ if __name__ == "__main__":
         max_turns=max_turns,
         approval_callback=approval_gate,
         request_timeout=request_timeout,
-        context_budget_tokens=context_budget
+        context_budget_tokens=context_budget,
+        model=str(config.get("MODEL", "") or "")
     )
+
+    # Startup reachability check: one clear line instead of a later surprise
+    print(agent.check_server())
 
     # 5. Run Interactive Loop
     print("Type '/quit' to exit, '/clear' to reset memory, '/cls' to clear screen.")

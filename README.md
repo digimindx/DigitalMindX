@@ -1,12 +1,12 @@
 # DigitalMindX
 
-A terminal AI agent that runs entirely on your machine. It talks to whatever model is currently loaded in LM Studio (no model names, no API keys, no cloud) and gives that model real tools: running OS commands, managing files in a sandboxed workspace, searching the web, and reading web pages.
+A terminal AI agent that runs entirely on your machine. It talks to any OpenAI-compatible server (LM Studio, Ollama, llama.cpp, or a remote endpoint), auto-detects the loaded model, and gives that model real tools: running OS commands, managing files in a sandboxed workspace, searching the web, and reading web pages.
 
 Every folder you run it in gets its own persistent memory, so each project remembers its own conversations.
 
 ## Features
 
-- Zero-config local LLM: connects to LM Studio at `http://localhost:1234/v1` and uses whichever model is loaded
+- Zero-config local LLM: connects to LM Studio at `http://localhost:1234/v1` out of the box, auto-detects the loaded model, and works with any OpenAI-compatible server via one config key
 - Agentic tool loop: the model chains tool calls until the task is done (with a round limit and loop detection)
 - 9 built-in tools: shell execution, system info, 5 file operations, web search, web page reading
 - Approval gate: you confirm every OS command before it runs, with extra warnings for destructive commands
@@ -22,7 +22,7 @@ Every folder you run it in gets its own persistent memory, so each project remem
 pip install -r requirements.txt
 ```
 
-Start the local server in LM Studio (Developer tab, default port 1234), then:
+Start the local server in LM Studio (Developer tab, default port 1234), or point `URL` in the config at any OpenAI-compatible server, then:
 
 ```
 python main.py
@@ -42,3 +42,7 @@ That is all the setup there is. Full instructions are in the user guide.
 ## Safety note
 
 DigitalMindX lets a local model run shell commands on your machine. Every command asks for your approval first (unless you turn on `AUTO_APPROVE`), and file tools are locked to the workspace folder. Keep approvals on unless you fully trust the model you loaded.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

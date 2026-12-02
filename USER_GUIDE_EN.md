@@ -18,9 +18,11 @@ pip install -r requirements.txt
 
 This installs the four libraries the agent needs: openai, ddgs, requests, beautifulsoup4.
 
-## 3. LM Studio setup
+## 3. Model server setup (LM Studio, Ollama, llama.cpp)
 
-DigitalMindX does not need to know which model you use. It simply talks to the local LM Studio server, and whatever model is loaded answers.
+DigitalMindX talks to any OpenAI-compatible server and does not need to know which model you use: it asks the server which models are loaded and uses the first one automatically. LM Studio is the default and needs no configuration at all.
+
+### LM Studio (default, zero config)
 
 1. Open LM Studio.
 2. Download a model that supports tool calling (function calling). Instruct models from the Qwen 2.5 or Llama 3 families work well.
@@ -34,7 +36,27 @@ http://localhost:1234
 
 6. Leave the server running while you use DigitalMindX.
 
-If your server runs on a different port or machine, change the `URL` key in the config file (see section 8).
+### Ollama
+
+Start Ollama with your model, then set the URL in the config (see section 8) to:
+
+```
+http://localhost:11434/v1
+```
+
+### llama.cpp server
+
+Start llama-server, then set the URL to its address, for example:
+
+```
+http://localhost:8080/v1
+```
+
+### Any other OpenAI-compatible server
+
+Set `URL` to its `/v1` endpoint, `API` to its API key (any string when the server ignores it), and `MODEL` to the exact model name if the server hosts several. Leave `MODEL` empty to auto-detect.
+
+Every startup prints one line telling you whether the server is reachable and which model will be used, so configuration mistakes show up immediately instead of mid-conversation.
 
 ## 4. First run
 
@@ -119,8 +141,11 @@ The global config lives at:
 | `API` | `lm-studio` | The API key sent to the server (LM Studio ignores it; any string works) |
 | `AUTO_APPROVE` | `false` | `true` skips the approval prompt for OS commands. Leave it `false` unless you trust the model |
 | `MAX_TURNS` | `8` | Maximum tool-call rounds per request before the agent stops and reports back |
+| `REQUEST_TIMEOUT` | `180` | Seconds to wait for the model server before giving up with a clear message |
+| `CONTEXT_BUDGET_TOKENS` | `6000` | Estimated token cap per request; older messages are skipped (never deleted) when the history grows past it |
+| `MODEL` | empty | Model name sent to the server. Empty auto-detects the server's first loaded model; set it when the server hosts several models |
 
-Missing keys are added automatically on the next run, so old config files keep working.
+Missing keys are added automatically on the next run, so old config files keep working. The per-folder `settings.json` next to your project is the config that travels with the folder; the global one in your home directory applies everywhere else.
 
 ### Per-folder overrides
 
